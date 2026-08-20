@@ -1,0 +1,428 @@
+#!/usr/bin/env bash
+# web2kindle — convierte páginas web a ePub legible y las envía al Kindle.
+# Alternativa local e ilimitada a Push-to-Kindle.
+set -euo pipefail
+
+here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/web2kindle"
+config="$config_dir/config"
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/web2kindle"
+log_file="$state_dir/log"
+
+# npm instala percollate en ~/.local/bin, que puede no estar en el PATH
+# cuando el script se lanza desde systemd o desde el servidor local.
+PATH="$HOME/.local/bin:$PATH"
+
+# Sin color cuando la salida no es un terminal: el servidor local captura
+# stderr y los códigos ANSI acabarían dentro del JSON de /health.
+if [[ -t 2 ]]; then
+    c_info=$'\033[1;34m'; c_warn=$'\033[1;33m'; c_err=$'\033[1;31m'; c_off=$'\033[0m'
+else
+    c_info=''; c_warn=''; c_err=''; c_off=''
+fi
+info() { printf '%s==>%s %s\n' "$c_info" "$c_off" "$*" >&2; }
+warn() { printf '%s!!%s %s\n' "$c_warn" "$c_off" "$*" >&2; }
+die()  { printf '%sxx%s %s\n' "$c_err" "$c_off" "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'FIN'
+Uso: web2kindle [opciones] <url> [url...]
+
+Modos de salida:
+  (por defecto)     Genera ePub y lo envía por correo al Kindle
+  --local           Genera AZW3 en LOCAL_DIR, sin enviar (para copiar por USB)
+  --both            Envía y además guarda el AZW3
+  --no-send         Solo genera el ePub y muestra la ruta (depuración)
+
+Contenido:
+  -t, --title T     Título (por defecto, el que detecta readability)
+  -a, --author A    Autor (por defecto, el dominio del sitio)
+  --bundle          Varias URL en un solo ePub (por defecto con varias URL)
+  --individual      Un archivo por URL
+  --js              Fuerza el renderizado con navegador (páginas con JavaScript)
+  --no-js           Desactiva el fallback de navegador
+  --cover           Genera portada (lento: lanza Chrome)
+
+Otros:
+  --keep            No borra el directorio temporal
+  --bookmarklet     Imprime el bookmarklet ya configurado y termina
+  -h, --help        Esta ayuda
+
+Configuración: ~/.config/web2kindle/config
+FIN
+}
+
+# --- Configuración ---------------------------------------------------------
+load_config() {
+    [[ -f $config ]] || die "No existe $config. Ejecuta ./install.sh primero."
+    # shellcheck disable=SC1090
+    source "$config"
+    : "${LOCAL_DIR:=$HOME/Offline/kindle/salida}"
+    : "${OUTPUT_PROFILE:=kindle_pw3}"
+    : "${MIN_CHARS:=1500}"
+    : "${SERVER_PORT:=8231}"
+    : "${SMTP_ENC:=TLS}"
+    # Por debajo de esto no hay artículo que enviar: la URL da un 404, un muro
+    # completo o una página vacía. Sin este suelo, percollate genera un ePub de
+    # 8 caracteres con código de salida 0 y acabaría en el Kindle.
+    : "${ABORT_CHARS:=200}"
+    # Se invoca Chrome directamente, así que un valor vacío significa que no
+    # hay ningún comando que ejecutar: hay que resolverlo aquí.
+    if [[ -z ${CHROME_BIN:-} ]]; then
+        CHROME_BIN=$(command -v google-chrome || command -v google-chrome-stable \
+                  || command -v chromium || command -v chromium-browser || true)
+    fi
+}
+
+require_send_config() {
+    for var in SMTP_HOST SMTP_USER SMTP_PASS FROM_ADDR KINDLE_ADDR; do
+        [[ -n ${!var:-} ]] || die "Falta $var en $config"
+        # Los valores de la plantilla producirían un error de SMTP oscuro
+        # («Nombre o servicio desconocido») en lugar de decir qué falta.
+        case ${!var} in
+            tu_usuario@*|tu_contraseña|tu_kindle@*|cambia_esto)
+                die "$var sigue con el valor de ejemplo. Edita $config" ;;
+        esac
+    done
+    [[ $KINDLE_ADDR == *@kindle.com ]] \
+        || warn "KINDLE_ADDR no acaba en @kindle.com; ¿seguro que es la dirección del dispositivo?"
+}
+
+# --- Utilidades ------------------------------------------------------------
+
+# Cuenta los caracteres de texto de un ePub, para decidir si la extracción
+# estática ha servido de algo. Sin dependencias: zipfile de la stdlib.
+epub_chars() {
+    python3 - "$1" <<'PY'
+import re, sys, zipfile
+total = 0
+try:
+    with zipfile.ZipFile(sys.argv[1]) as z:
+        for name in z.namelist():
+            if name.endswith(('.xhtml', '.html', '.htm')):
+                html = z.read(name).decode('utf-8', 'replace')
+                html = re.sub(r'(?is)<(script|style).*?</\1>', ' ', html)
+                total += len(re.sub(r'\s+', ' ', re.sub(r'(?s)<[^>]+>', ' ', html)).strip())
+except Exception:
+    pass
+print(total)
+PY
+}
+
+# percollate no propaga el idioma del artículo a los metadatos del ePub: los
+# deja en 'eng' aunque el HTML declare otro. El Kindle usa ese campo para la
+# partición de palabras y el diccionario, así que lo corregimos leyendo el
+# lang= del propio contenido.
+epub_lang() {
+    python3 - "$1" <<'PY'
+import re, sys, zipfile
+lang = ''
+try:
+    with zipfile.ZipFile(sys.argv[1]) as z:
+        for name in z.namelist():
+            if name.endswith(('.xhtml', '.html', '.htm')) and 'nav' not in name:
+                head = z.read(name).decode('utf-8', 'replace')[:4000]
+                m = re.search(r'\blang="([a-zA-Z-]{2,8})"', head)
+                if m:
+                    lang = m.group(1)
+                    break
+except Exception:
+    pass
+print(lang)
+PY
+}
+
+slugify() {
+    python3 - "$1" <<'PY'
+import re, sys, unicodedata
+s = unicodedata.normalize('NFKD', sys.argv[1]).encode('ascii', 'ignore').decode()
+s = re.sub(r'[^\w\s-]', '', s).strip().lower()
+print(re.sub(r'[\s_-]+', '-', s)[:80] or 'articulo')
+PY
+}
+
+# Título y autor por defecto: los que percollate ya escribió en el ePub, y el
+# dominio como autor cuando el artículo no declara ninguno.
+epub_title() { ebook-meta "$1" 2>/dev/null | sed -n 's/^Title *: *//p' | head -1; }
+epub_author() { ebook-meta "$1" 2>/dev/null | sed -n 's/^Author(s) *: *//p' | head -1; }
+domain_of() { printf '%s\n' "$1" | sed -E 's#^[a-z]+://([^/]+).*#\1#; s/^www\.//'; }
+
+log() {
+    mkdir -p "$state_dir"
+    printf '%s\t%s\t%s\n' "$(date -Is)" "$1" "$2" >>"$log_file"
+}
+
+# --- Extracción ------------------------------------------------------------
+
+# Extrae con percollate directamente. Rápido, sin navegador; falla en las
+# páginas que construyen el cuerpo con JavaScript.
+extract_static() {
+    local out=$1; shift
+    percollate epub "$@" \
+        --style "$here/lib/kindle.css" \
+        --output "$out" \
+        "${percollate_opts[@]}" >&2
+}
+
+# Renderiza la página con Chrome y le pasa el DOM resultante a percollate, que
+# es lo que percollate no hace por su cuenta: ejecutar el JavaScript.
+#
+# Se usa Chrome directamente (--dump-dom) en lugar de single-file-cli porque
+# éste depende de Puppeteer 19, incompatible con las versiones actuales de
+# Chrome: falla con «Execution context not found» y, además, devuelve código 0
+# sin escribir nada.
+#
+# Se usa un archivo intermedio en lugar de una tubería: percollate acepta el
+# HTML por stdin, pero con páginas grandes el parseador de jsdom falla y el
+# error se pierde entre el volcado. Con un archivo local el camino es fiable.
+extract_rendered() {
+    local out=$1 url=$2
+    local html="$tmp/rendered.html"
+
+    [[ -n $CHROME_BIN && -x $CHROME_BIN ]] || {
+        warn 'No hay navegador disponible: ajusta CHROME_BIN en la configuración'
+        return 1
+    }
+
+    # --virtual-time-budget adelanta los temporizadores para no esperar en real
+    # a que la página termine de montarse.
+    "$CHROME_BIN" --headless=new --disable-gpu \
+        --virtual-time-budget=10000 \
+        --dump-dom "$url" >"$html" 2>/dev/null || return 1
+    [[ -s $html ]] || return 1
+
+    # jsdom escupe avisos de CSS y trazas de pila que no son fallos; filtrarlos
+    # para que un error real siga siendo visible.
+    percollate epub "$html" --url "$url" \
+        --style "$here/lib/kindle.css" \
+        --output "$out" \
+        "${percollate_opts[@]}" 2>&1 \
+        | grep -vE '^\s+at |Could not parse CSS|CSSStyleDeclaration' >&2 || true
+    [[ -s $out ]] || return 1
+
+    # Cuando la página trae imágenes como data: URI, percollate las extrae con
+    # extensión '.image' y un media-type inválido; el ePub no valida y los
+    # lectores pueden descartarlas en silencio. Es un no-op si no hay ninguna.
+    local fixed; fixed=$(python3 "$here/lib/fix_epub_images.py" "$out" 2>/dev/null || echo 0)
+    (( fixed )) && info "Imágenes reparadas: $fixed"
+    return 0
+}
+
+# Genera el ePub de una o varias URL, con fallback a navegador si el resultado
+# estático sale sospechosamente corto.
+build_epub() {
+    local out=$1; shift
+    local -a urls=("$@")
+
+    if [[ $force_js == 1 ]]; then
+        (( ${#urls[@]} == 1 )) || die "--js solo admite una URL a la vez"
+        info "Renderizando con navegador: ${urls[0]}"
+        extract_rendered "$out" "${urls[0]}" || die "Falló el renderizado de ${urls[0]}"
+        assert_not_empty "$out" "${urls[0]}"
+        return
+    fi
+
+    info "Extrayendo: ${urls[*]}"
+    if ! extract_static "$out" "${urls[@]}" || [[ ! -s $out ]]; then
+        [[ $allow_js == 1 && ${#urls[@]} == 1 ]] \
+            || die "percollate no pudo procesar ${urls[*]}"
+        warn 'La extracción estática falló; reintentando con navegador'
+        extract_rendered "$out" "${urls[0]}" || die "Falló el renderizado de ${urls[0]}"
+        assert_not_empty "$out" "${urls[0]}"
+        return
+    fi
+
+    local chars; chars=$(epub_chars "$out")
+    info "Texto extraído: $chars caracteres"
+    if (( chars < MIN_CHARS )) && [[ $allow_js == 1 && ${#urls[@]} == 1 ]]; then
+        warn "Menos de $MIN_CHARS caracteres: la página probablemente necesita JavaScript"
+        local rendered="$tmp/rendered.epub"
+        if extract_rendered "$rendered" "${urls[0]}" && [[ -s $rendered ]]; then
+            local chars2; chars2=$(epub_chars "$rendered")
+            info "Con navegador: $chars2 caracteres"
+            if (( chars2 > chars )); then
+                mv "$rendered" "$out"
+            else
+                warn 'El renderizado no mejoró el resultado; se conserva la versión estática'
+            fi
+        else
+            warn 'El renderizado con navegador falló; se conserva la versión estática'
+        fi
+    fi
+
+    assert_not_empty "$out" "${urls[0]}"
+}
+
+# Suelo duro: si tras todos los intentos no hay texto, no se envía nada. Un
+# 404, un muro de pago completo o una URL mal escrita producen un ePub válido
+# pero vacío y percollate sale con código 0, así que hay que comprobarlo aquí.
+assert_not_empty() {
+    local chars; chars=$(epub_chars "$1")
+    (( chars >= ABORT_CHARS )) && return 0
+    die "Solo se extrajeron $chars caracteres de $2: no hay artículo que enviar.
+   Comprueba la URL, o prueba con --js si la página carga el texto con JavaScript."
+}
+
+# --- Salida ---------------------------------------------------------------
+
+set_metadata() {
+    local epub=$1 url=$2
+    local title=${opt_title:-$(epub_title "$epub")}
+    local author=${opt_author:-$(epub_author "$epub")}
+    [[ -z $author || $author == Unknown ]] && author=$(domain_of "$url")
+    [[ -z $title ]] && title=$(domain_of "$url")
+    local -a meta=(
+        --title "$title"
+        --authors "$author"
+        --comments "Origen: $url · Recuperado el $(date '+%d/%m/%Y %H:%M')"
+    )
+    local lang; lang=$(epub_lang "$epub")
+    [[ -n $lang ]] && meta+=(--language "$lang")
+    ebook-meta "$epub" "${meta[@]}" >/dev/null
+    printf '%s\n' "$title"
+}
+
+send_to_kindle() {
+    local epub=$1 title=$2
+    require_send_config
+    info "Enviando «$title» a $KINDLE_ADDR"
+    # La contraseña va por argv (calibre-smtp no acepta otra forma): visible en
+    # `ps` para procesos locales mientras dura el envío.
+    if calibre-smtp \
+        --attachment "$epub" \
+        --subject "$title" \
+        --relay "$SMTP_HOST" \
+        --port "${SMTP_PORT:-465}" \
+        --username "$SMTP_USER" \
+        --password "$SMTP_PASS" \
+        --encryption-method "$SMTP_ENC" \
+        "$FROM_ADDR" "$KINDLE_ADDR" \
+        "Enviado con web2kindle."
+    then
+        info 'Correo entregado al servidor SMTP'
+        warn "Si no aparece en el Kindle, comprueba que $FROM_ADDR está en la lista de correos aprobados de Amazon (los descarta en silencio)."
+        return 0
+    fi
+    return 1
+}
+
+save_local() {
+    local epub=$1 title=$2
+    mkdir -p "$LOCAL_DIR"
+    local dest="$LOCAL_DIR/$(slugify "$title").azw3"
+    info "Convirtiendo a AZW3 → $dest"
+    ebook-convert "$epub" "$dest" --output-profile "$OUTPUT_PROFILE" >/dev/null
+    printf '%s\n' "$dest"
+}
+
+print_bookmarklet() {
+    python3 - "$SERVER_PORT" "$SERVER_TOKEN" <<'PY'
+import sys
+port, token = sys.argv[1], sys.argv[2]
+js = (
+    "javascript:(()=>{fetch('http://127.0.0.1:%s/send',{method:'POST',"
+    "headers:{'Content-Type':'text/plain'},"
+    "body:JSON.stringify({url:location.href,token:'%s'})})"
+    ".then(r=>r.ok?alert('Enviado al Kindle'):r.text().then(t=>alert('Error: '+t)),"
+    "e=>alert('Error: '+e));})()" % (port, token)
+)
+print(js)
+PY
+}
+
+# --- Argumentos -----------------------------------------------------------
+mode=send            # send | local | both | none
+opt_title=''
+opt_author=''
+force_js=0
+allow_js=1
+keep=0
+bundle=auto
+want_cover=0
+urls=()
+
+while (( $# )); do
+    case $1 in
+        --local)       mode=local ;;
+        --both)        mode=both ;;
+        --no-send)     mode=none ;;
+        -t|--title)    opt_title=${2:?falta el título}; shift ;;
+        -a|--author)   opt_author=${2:?falta el autor}; shift ;;
+        --bundle)      bundle=yes ;;
+        --individual)  bundle=no ;;
+        --js)          force_js=1 ;;
+        --no-js)       allow_js=0 ;;
+        --cover)       want_cover=1 ;;
+        --keep)        keep=1 ;;
+        --bookmarklet) load_config; print_bookmarklet; exit 0 ;;
+        -h|--help)     usage; exit 0 ;;
+        -*)            die "Opción desconocida: $1 (usa --help)" ;;
+        *)             urls+=("$1") ;;
+    esac
+    shift
+done
+
+(( ${#urls[@]} )) || { usage; exit 1; }
+load_config
+
+for u in "${urls[@]}"; do
+    [[ $u == http://* || $u == https://* ]] || die "No parece una URL: $u"
+done
+
+percollate_opts=()
+[[ -n $opt_title ]] && percollate_opts+=(--title "$opt_title")
+[[ -n $opt_author ]] && percollate_opts+=(--author "$opt_author")
+# La portada obliga a lanzar Chrome; solo si se pide explícitamente.
+(( want_cover )) && percollate_opts+=(--cover) || percollate_opts+=(--no-cover)
+
+tmp=$(mktemp -d /tmp/web2kindle.XXXXXX)
+cleanup() { (( keep )) && info "Temporal conservado: $tmp" || rm -rf "$tmp"; }
+trap cleanup EXIT
+
+# --- Ejecución ------------------------------------------------------------
+process() {
+    local -a group=("$@")
+    local epub="$tmp/$(( ++n )).epub"
+    build_epub "$epub" "${group[@]}"
+    [[ -s $epub ]] || die "No se generó el ePub"
+
+    local title; title=$(set_metadata "$epub" "${group[0]}")
+
+    case $mode in
+        none)
+            local dest="$tmp/$(slugify "$title").epub"
+            mv "$epub" "$dest"; keep=1
+            info "ePub generado (sin enviar):"
+            printf '%s\n' "$dest"
+            log "${group[*]}" 'generado'
+            ;;
+        local)
+            save_local "$epub" "$title"
+            log "${group[*]}" 'local'
+            ;;
+        send|both)
+            if send_to_kindle "$epub" "$title"; then
+                log "${group[*]}" 'enviado'
+            else
+                log "${group[*]}" 'ERROR envío'
+                die 'Falló el envío por SMTP'
+            fi
+            # Un `[[ ]] && {…}` como última sentencia haría que la función
+            # devolviera 1 cuando el modo es 'send', y con `set -e` el script
+            # abortaría tras un envío correcto.
+            if [[ $mode == both ]]; then
+                save_local "$epub" "$title"
+                log "${group[*]}" 'local'
+            fi
+            ;;
+    esac
+}
+
+n=0
+# Por defecto, una URL sola es un artículo y varias son un solo volumen
+# (mismo criterio que percollate). --individual las separa.
+if [[ $bundle == no ]]; then
+    for u in "${urls[@]}"; do process "$u"; done
+else
+    process "${urls[@]}"
+fi

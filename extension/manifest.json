@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "web2kindle",
+  "version": "1.0",
+  "description": "Envía la página actual al Kindle a través del servidor local de web2kindle.",
+  "permissions": ["storage", "contextMenus", "notifications", "activeTab"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
+  },
+  "action": {
+    "default_title": "Enviar al Kindle"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "web2kindle@local"
+    }
+  }
+}

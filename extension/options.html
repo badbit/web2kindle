@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="es">
+	<head>
+		<meta charset="utf-8" />
+		<title>web2kindle</title>
+		<style>
+			body {
+				font: 14px/1.5 system-ui, sans-serif;
+				margin: 1.5em;
+				max-width: 26em;
+			}
+			label {
+				display: block;
+				margin: 1em 0 0.25em;
+				font-weight: 600;
+			}
+			input {
+				width: 100%;
+				padding: 0.4em;
+				box-sizing: border-box;
+				font: inherit;
+			}
+			button {
+				margin-top: 1.2em;
+				padding: 0.45em 1.2em;
+				font: inherit;
+			}
+			#estado {
+				margin-top: 1em;
+				min-height: 1.5em;
+			}
+			.ok {
+				color: #17692b;
+			}
+			.mal {
+				color: #b3261e;
+			}
+			small {
+				color: #666;
+				font-weight: normal;
+			}
+		</style>
+	</head>
+	<body>
+		<h1>web2kindle</h1>
+
+		<label for="port">Puerto del servidor local</label>
+		<input id="port" type="number" min="1" max="65535" />
+
+		<label for="token">Token
+			<small>— el valor de SERVER_TOKEN en ~/.config/web2kindle/config</small>
+		</label>
+		<input id="token" type="text" spellcheck="false" autocomplete="off" />
+
+		<button id="guardar">Guardar</button>
+		<button id="probar">Probar conexión</button>
+
+		<div id="estado"></div>
+
+		<script src="options.js"></script>
+	</body>
+</html>

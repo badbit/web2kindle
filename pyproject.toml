@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "web2kindle"
+version = "2.0.0"
+description = "Convierte páginas web a EPUB legible y las envía al Kindle, sin servidores de terceros"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "badbit", email = "badbit@disroot.org" }]
+keywords = ["kindle", "epub", "readability", "send-to-kindle", "e-ink"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Text Processing :: Markup :: HTML",
+]
+
+# Deliberadamente cortas: todo lo demás sale de la biblioteca estándar.
+# `zipfile` escribe el EPUB, `smtplib` manda el correo y `socket` habla CDP con
+# Chrome, así que no hay ni ebooklib, ni aiosmtplib, ni un cliente WebSocket.
+dependencies = [
+    "trafilatura>=1.12",
+    "pillow>=9.2",
+    "beautifulsoup4>=4.11",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.4", "ruff>=0.6"]
+
+[project.scripts]
+web2kindle = "web2kindle.cli:main"
+web2kindle-server = "web2kindle.server:main"
+
+[project.urls]
+Homepage = "https://github.com/badbit/web2kindle"
+Issues = "https://github.com/badbit/web2kindle/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/web2kindle"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

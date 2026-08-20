@@ -1,0 +1,153 @@
+/* Hoja de estilo del artículo: deliberadamente corta.
+ *
+ * Lo importante de este fichero es lo que NO declara.
+ *
+ * En `body` no hay `font-family` ni `font-size`. Es intencionado: en cuanto un
+ * EPUB fija la tipografía, el Kindle lo interpreta como «fuente del editor» y
+ * el menú Aa deja de mandar sobre el texto; hay que ir a desactivarla a mano
+ * para volver a elegir letra y cuerpo. Como el objetivo es leer cómodo, la
+ * decisión se le deja al lector y aquí solo se define la estructura.
+ *
+ * Por el mismo motivo tampoco hay `text-align` en el cuerpo: los Kindle
+ * recientes tienen su propio ajuste de justificación. Si prefieres imponerla,
+ * pon JUSTIFY=1 en la configuración y se añade la regla.
+ *
+ * Y no hay ni `background-color` (en tinta electrónica sale gris sucio y gasta
+ * un refresco entero), ni `@font-face` (el fichero engordaría para nada), ni
+ * medidas en píxeles: todo va en em, que es lo que escala con el ajuste del
+ * usuario.
+ */
+
+body {
+  margin: 0;
+  padding: 0;
+  widows: 2;
+  orphans: 2;
+}
+
+/* --------------------------------------------------------------- titulares */
+h1, h2, h3, h4, h5, h6 {
+  line-height: 1.25;
+  text-align: left;
+  -webkit-hyphens: none;
+  hyphens: none;
+  page-break-after: avoid;
+  break-after: avoid;
+}
+
+h1 { font-size: 1.5em;  margin: 0 0 0.3em; }
+h2 { font-size: 1.25em; margin: 1.4em 0 0.4em; }
+h3 { font-size: 1.1em;  margin: 1.2em 0 0.35em; }
+h4, h5, h6 { font-size: 1em; margin: 1em 0 0.3em; }
+
+/* Cabecera del artículo: autor, medio y fecha bajo el título. */
+.w2k-meta {
+  font-size: 0.8em;
+  margin: 0 0 1.4em;
+  padding-bottom: 0.4em;
+  border-bottom: 1px solid #999999;
+}
+
+/* Enlace de origen, al final del texto. */
+.w2k-source {
+  font-size: 0.75em;
+  margin-top: 2em;
+  padding-top: 0.4em;
+  border-top: 1px solid #999999;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+}
+
+/* ------------------------------------------------------------------ cuerpo */
+p { margin: 0 0 0.7em; }
+
+/* Los enlaces subrayados en gris ensucian una pantalla sin color; el destino
+ * no se puede visitar desde el Kindle, así que se dejan como texto normal. */
+a, a:link, a:visited {
+  color: inherit;
+  text-decoration: none;
+}
+
+blockquote {
+  margin: 1em 0 1em 1em;
+  padding-left: 0.8em;
+  border-left: 2px solid #666666;
+}
+
+ul, ol { margin: 0.7em 0 0.7em 1.2em; padding-left: 1em; }
+li { margin-bottom: 0.25em; }
+
+/* Monoespaciada solo aquí, que es donde la anchura fija significa algo. Las
+ * líneas largas se parten: en seis pulgadas no cabe casi nada. */
+pre, code, kbd, samp {
+  font-family: "Courier New", monospace;
+  -webkit-hyphens: none;
+  hyphens: none;
+}
+pre {
+  font-size: 0.85em;
+  line-height: 1.35;
+  text-align: left;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+  margin: 1em 0;
+  padding: 0.4em;
+  border: 1px solid #999999;
+}
+pre code { font-size: 1em; border: none; padding: 0; }
+
+hr {
+  border: none;
+  border-top: 1px solid #999999;
+  margin: 1.5em 20%;
+}
+
+/* ---------------------------------------------------------------- imágenes */
+img {
+  max-width: 100%;
+  height: auto;
+}
+
+figure {
+  margin: 1em 0;
+  text-align: center;
+  page-break-inside: avoid;
+  break-inside: avoid;
+}
+
+figcaption {
+  font-size: 0.8em;
+  font-style: italic;
+  text-align: center;
+  margin-top: 0.3em;
+}
+
+/* ------------------------------------------------------------------ tablas */
+table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 0.85em;
+  margin: 1em 0;
+}
+
+th, td {
+  border: 1px solid #999999;
+  padding: 0.3em 0.4em;
+  text-align: left;
+  -webkit-hyphens: none;
+  hyphens: none;
+}
+
+/* ----------------------------------------------------------------- portada */
+.w2k-cover {
+  margin: 0;
+  padding: 0;
+  text-align: center;
+  page-break-after: always;
+  break-after: page;
+}
+.w2k-cover img {
+  max-width: 100%;
+  max-height: 100%;
+}

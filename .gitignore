@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Herramientas
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Salidas de pruebas
+*.epub
+*.azw3
+salida/
+
+# Configuración local: lleva la contraseña del correo, nunca al repositorio.
+config
+!config.example

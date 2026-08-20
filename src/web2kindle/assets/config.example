@@ -1,0 +1,77 @@
+# Configuración de web2kindle
+#
+# Se crea sola con:  web2kindle --init-config
+# Vive en:           ~/.config/web2kindle/config   (permisos 0600)
+#
+# Formato CLAVE=valor, sin espacios alrededor del `=`. Entrecomilla los valores
+# con caracteres especiales. Ya no se ejecuta como script de shell —se lee y se
+# desentrecomilla— pero el formato es el mismo de siempre.
+
+# --- SMTP del remitente ---------------------------------------------------
+# Disroot: smtp.disroot.org, 465 con SSL o 587 con TLS (STARTTLS).
+SMTP_HOST=smtp.disroot.org
+SMTP_PORT=465
+SMTP_ENC=SSL          # SSL (465) | TLS (STARTTLS, 587) | NONE
+SMTP_USER=tu_usuario@disroot.org
+SMTP_PASS=tu_contraseña
+
+# Dirección remitente. IMPORTANTE: tiene que estar en la lista de correos
+# aprobados de Amazon (Gestionar contenido y dispositivos → Preferencias →
+# Configuración de documentos personales). Si no está, Amazon descarta el
+# correo en silencio: no hay rebote ni aviso de ningún tipo.
+FROM_ADDR=tu_usuario@disroot.org
+
+# --- Destino --------------------------------------------------------------
+# La dirección @kindle.com del dispositivo, en esa misma pantalla de Amazon.
+KINDLE_ADDR=tu_kindle@kindle.com
+
+# --- Modo local (USB) -----------------------------------------------------
+# Solo lo usa `--local` / `--both`, y es lo único que necesita Calibre.
+LOCAL_DIR=$HOME/Offline/kindle/salida
+# Perfil de salida de Calibre para el AZW3:
+#   kindle_pw3, kindle_oasis, kindle_scribe, kindle_voyage, kindle_dx, kindle
+OUTPUT_PROFILE=kindle_pw3
+
+# --- Servidor local -------------------------------------------------------
+SERVER_PORT=8231
+# Token compartido con el bookmarklet y la extensión. Genera uno con:
+#   python3 -c "import secrets; print(secrets.token_urlsafe(24))"
+SERVER_TOKEN=cambia_esto
+
+# --- Extracción -----------------------------------------------------------
+# Navegador para renderizar las páginas que montan el texto con JavaScript.
+# Vacío = se busca google-chrome o chromium en el PATH.
+CHROME_BIN=/usr/bin/google-chrome
+# Si la extracción estática baja de este número de caracteres, se prueban las
+# otras estrategias (JSON-LD y navegador) y se conserva la que más texto dé.
+MIN_CHARS=1500
+# Por debajo de este número se aborta sin enviar nada: significa que la URL da
+# un 404, una página vacía o un muro de pago completo.
+ABORT_CHARS=200
+# Segundos de espera. TIMEOUT es para las descargas; BROWSER_BUDGET es el tope
+# que se le concede a una página para terminar de montarse (se sale antes en
+# cuanto el texto deja de crecer).
+TIMEOUT=30
+BROWSER_BUDGET=25
+# Identificación ante los servidores. Descomenta y cambia solo si algún sitio
+# te está sirviendo una versión distinta de la página. Dejarlo vacío no vale:
+# muchos servidores rechazan las peticiones sin User-Agent.
+#USER_AGENT=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36
+
+# --- Libro ----------------------------------------------------------------
+# Idioma de los metadatos. Vacío = el que declare la página. El Kindle lo usa
+# para la partición de palabras y el diccionario.
+LANGUAGE=
+# Portada tipográfica generada. Ponlo a 0 si prefieres los documentos sin ella.
+COVER=1
+# Imágenes dentro del EPUB. A 0 se manda solo el texto y el archivo pesa nada.
+EMBED_IMAGES=1
+IMAGE_MAX_WIDTH=1200
+# A 1 se convierten a escala de grises: se ahorra la mitad del tamaño y en un
+# Kindle sin color se ve exactamente igual.
+IMAGE_GRAYSCALE=0
+# A 1 se impone la justificación del texto. Por omisión está apagado para que
+# mande el ajuste del propio Kindle.
+JUSTIFY=0
+# Hoja de estilo propia que sustituye a la de serie (ruta absoluta).
+CSS_FILE=

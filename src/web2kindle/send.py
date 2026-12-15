@@ -26,6 +26,7 @@ import ssl
 from email.message import EmailMessage
 
 from .config import Config
+from .config import _smtp_enc as _normalize_enc
 
 # Amazon lo ha ido moviendo; hoy documenta 50 MB por mensaje, contando ya la
 # codificación del adjunto.
@@ -69,7 +70,10 @@ def send(data: bytes, filename: str, *, subject: str, cfg: Config) -> None:
 
 def _deliver(mensaje: EmailMessage, cfg: Config) -> None:
     contexto = ssl.create_default_context()
-    encriptado = (cfg.smtp_enc or "SSL").upper()
+    try:
+        encriptado = _normalize_enc(cfg.smtp_enc or "SSL")
+    except Exception as exc:             # ConfigError: no se manda en claro jamás
+        raise SendError(str(exc)) from exc
 
     try:
         if encriptado == "SSL":

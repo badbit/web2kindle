@@ -85,6 +85,7 @@ class Config:
     make_cover: bool = True
     justify: bool = False          # ver assets/kindle.css: apagado a propósito
     css_file: str = ""             # hoja propia que sustituye a la de serie
+    allow_private_urls: bool = False  # True = también se descarga de la LAN/localhost
 
     # ------------------------------------------------------------------ carga
     @classmethod
@@ -105,7 +106,7 @@ class Config:
         cfg = cls()
         cfg.smtp_host = get("SMTP_HOST", cfg.smtp_host)
         cfg.smtp_port = _int(get("SMTP_PORT"), cfg.smtp_port)
-        cfg.smtp_enc = (get("SMTP_ENC") or cfg.smtp_enc).upper()
+        cfg.smtp_enc = _smtp_enc(get("SMTP_ENC") or cfg.smtp_enc)
         cfg.smtp_user = get("SMTP_USER", cfg.smtp_user)
         cfg.smtp_pass = get("SMTP_PASS", cfg.smtp_pass)
         cfg.from_addr = get("FROM_ADDR", cfg.from_addr)
@@ -133,6 +134,7 @@ class Config:
         cfg.make_cover = _bool(get("COVER"), cfg.make_cover)
         cfg.justify = _bool(get("JUSTIFY"), cfg.justify)
         cfg.css_file = get("CSS_FILE", cfg.css_file)
+        cfg.allow_private_urls = _bool(get("ALLOW_PRIVATE_URLS"), cfg.allow_private_urls)
         return cfg
 
     # ------------------------------------------------------------ validación
@@ -165,25 +167,57 @@ class Config:
         return ""
 
 
+# Solo a las rutas se les expande `$HOME` y similares. Expandir una contraseña
+# (`SMTP_PASS=pa$HOMEss`) corrumpía el secreto en silencio.
+_EXPAND_KEYS = frozenset({"LOCAL_DIR", "CSS_FILE", "CHROME_BIN"})
+
+
 def parse_env_file(path: Path) -> dict[str, str]:
     """Lee un fichero `CLAVE=valor` sin ejecutarlo.
 
-    `shlex.split` desentrecomilla como el shell; `expandvars` resuelve el
-    `$HOME` que trae la plantilla. Lo que no encaje se ignora en silencio: el
-    fichero es de quien lo escribe y puede llevar comentarios y líneas sueltas.
+    Sin comillas el valor es **todo** lo que sigue al `=` (sin espacios se
+    pierde en silencio una contraseña con espacios, y un `#` pegado a la
+    palabra tampoco es comentario). Con comillas, `shlex` quita las comillas
+    como lo haría el shell. `$VARIABLE` solo se expande en claves de ruta.
+    Lo que no encaje se ignora: puede llevar comentarios y líneas sueltas.
     """
     out: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        key, _, value = line.partition("=")
-        try:
-            parts = shlex.split(value, comments=True)
-        except ValueError:                       # comillas sin cerrar
-            parts = [value.strip()]
-        out[key.strip()] = os.path.expandvars(parts[0]) if parts else ""
+        key, _, raw = line.partition("=")
+        key = key.strip()
+        raw = raw.strip()
+        if raw[:1] in ("'", '"'):
+            try:
+                parts = shlex.split(raw, comments=True)
+                value = parts[0] if parts else ""
+            except ValueError:                   # comillas sin cerrar
+                value = raw.strip("'\"")
+        else:
+            # Comentario solo si va precedido de espacio (`clave # nota`).
+            value = raw
+            for sep in (" #", "\t#"):
+                if sep in value:
+                    value = value.split(sep, 1)[0]
+            value = value.strip()
+        if key in _EXPAND_KEYS:
+            value = os.path.expandvars(os.path.expanduser(value))
+        out[key] = value
     return out
+
+
+def _smtp_enc(value: str) -> str:
+    """Normaliza SMTP_ENC y rechaza valores que caerían a texto plano."""
+    enc = (value or "SSL").strip().upper()
+    if enc == "STARTTLS":
+        enc = "TLS"
+    if enc not in {"SSL", "TLS", "NONE"}:
+        raise ConfigError(
+            f"SMTP_ENC={value!r} no vale: usa SSL (465), TLS (587) o NONE"
+        )
+    return enc
 
 
 def _int(value: str | None, default: int) -> int:

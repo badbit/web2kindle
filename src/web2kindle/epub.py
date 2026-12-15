@@ -19,6 +19,7 @@ Detalles del formato que no son evidentes y que rompen el libro si se olvidan:
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 import uuid
@@ -91,7 +92,17 @@ def build(
 
     css = css or default_css()
     language = language or "es"
-    identifier = identifier or f"urn:uuid:{uuid.uuid4()}"
+    if not identifier:
+        # Determinista por contenido: reenviar el mismo artículo no crea un
+        # libro nuevo en el Kindle, y uno distinto sí.
+        huella = hashlib.sha256()
+        huella.update((source_url or title).encode("utf-8", "replace"))
+        for chapter in chapters:
+            huella.update(b"\0")
+            huella.update((chapter.url or chapter.title).encode("utf-8", "replace"))
+            huella.update(b"\0")
+            huella.update((chapter.html or "").encode("utf-8", "replace"))
+        identifier = f"urn:uuid:{uuid.UUID(hex=huella.hexdigest()[:32])}"
     modified = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     # --- ficheros de contenido ---------------------------------------------

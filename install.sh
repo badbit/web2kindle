@@ -36,10 +36,15 @@ command -v ebook-convert >/dev/null \
 if command -v pipx >/dev/null; then
     info 'Instalando con pipx'
     pipx install --force "$here"
+elif command -v uv >/dev/null; then
+    info 'Instalando con uv tool'
+    uv tool install --force "$here"
 else
-    warn 'pipx no está instalado (sudo apt install pipx); se usa pip --user.'
+    warn 'Ni pipx ni uv están instalados; se usa pip --user (puede fallar en'
+    warn 'entornos "externally managed"; en ese caso: sudo apt install pipx).'
     info 'Instalando con pip --user'
-    python3 -m pip install --user --upgrade "$here"
+    python3 -m pip install --user --upgrade "$here" \
+        || die 'pip falló. Instala pipx (sudo apt install pipx) y repite.'
 fi
 
 hash -r

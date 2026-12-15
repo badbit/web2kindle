@@ -55,6 +55,7 @@ KEEP_ATTRS = {
 _SIN_TEXTO_SUELTO = ("ul", "ol", "table", "tbody", "thead", "tr", "figure")
 
 LAZY_SRC_ATTRS = ("data-src", "data-original", "data-lazy-src", "data-hi-res-src", "data-url")
+SRCSET_ATTRS = ("srcset", "data-srcset", "data-lazy-srcset", "imagesrcset")
 
 TRACKING_MARKERS = (
     "doubleclick.net", "google-analytics.com", "googletagmanager.com",
@@ -130,6 +131,29 @@ def _prune(soup: BeautifulSoup) -> None:
                 del tag[attr]
 
 
+def _best_srcset(img: Tag) -> str:
+    """El candidato `srcset` más grande (hasta 1600w); cadena vacía si no hay.
+
+    El parseo es simple (sin comas dentro de las URL, que solo aparecen en
+    `data:`) y sirve para el caso habitual: `src` pequeño de reserva y la
+    foto buena declarada en `srcset`.
+    """
+    mejor, mejor_ancho = "", -1
+    for attr in SRCSET_ATTRS:
+        for entrada in (img.get(attr) or "").split(","):
+            partes = entrada.split()
+            if not partes or partes[0].startswith("data:"):
+                continue
+            ancho = 0
+            if len(partes) > 1 and partes[1].endswith("w") and partes[1][:-1].isdigit():
+                ancho = int(partes[1][:-1])
+            if ancho > mejor_ancho:
+                mejor, mejor_ancho = partes[0], ancho
+    if mejor_ancho > 1600:
+        return mejor                      # el mayor disponible; ya lo reduce Pillow
+    return mejor
+
+
 def _clean_img(img: Tag, base_url: str) -> None:
     src = (img.get("src") or "").strip()
     # Muchos sitios dejan en `src` un GIF transparente o un SVG de relleno y
@@ -139,6 +163,15 @@ def _clean_img(img: Tag, base_url: str) -> None:
             if candidate := (img.get(attr) or "").strip():
                 src = candidate
                 break
+    if not src or src.startswith("data:image/svg") or src.startswith("data:image/gif"):
+        if candidate := _best_srcset(img):
+            src = candidate
+    elif (srcset_best := _best_srcset(img)) and any(
+        a in img.attrs for a in SRCSET_ATTRS
+    ):
+        # `src` presente pero declarado solo; si hay srcset con anchos, manda
+        # el mayor candidato (el `src` suele ser la versión pequeña).
+        src = srcset_best
     if not src or _is_tracker(img, src):
         _remove_with_container(img)
         return
@@ -160,10 +193,17 @@ def _clean_anchor(anchor: Tag, base_url: str) -> None:
     href = (anchor.get("href") or "").strip()
     # Un enlace a un ancla que no existe dentro del EPUB es un enlace roto en el
     # lector; y `javascript:` no significa nada fuera del navegador.
-    if not href or href.startswith("#") or href.lower().startswith(("javascript:", "vbscript:")):
-        anchor.unwrap()
+    if (
+        not href
+        or href.startswith("#")
+        or href.lower().startswith(("javascript:", "vbscript:", "file:"))
+    ):
+        anchor.unwrap()                  # un file:// de origen no vale en el EPUB
         return
     absoluto = _absolutize(href, base_url)
+    if absoluto.lower().startswith("file:"):   # relativo resuelto contra un fichero
+        anchor.unwrap()
+        return
     # Las llamadas de nota al pie («[1]») apuntan al ancla del artículo original:
     # como texto siguen valiendo, como enlace no llevan a ninguna parte.
     if re.fullmatch(r"\[\s*\d+\s*\]|\d+", anchor.get_text(strip=True) or "") and "#" in absoluto:

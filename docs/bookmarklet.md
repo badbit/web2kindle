@@ -23,9 +23,9 @@ Es la forma más parecida a Push-to-Kindle sin instalar nada en el navegador.
 3. Crea un marcador nuevo en el navegador, ponle el nombre que quieras
    («→ Kindle») y pega la línea completa en el campo de la **URL**.
 
-Al pulsarlo aparece un aviso de «Enviado al Kindle» en cuanto el servidor
-acepta la petición. La conversión y el envío siguen en segundo plano: tardan
-entre unos segundos y un minuto según la página.
+Al pulsarlo aparece un aviso de «Aceptado: convirtiendo y enviando» en cuanto
+el servidor acepta la petición. La conversión y el envío siguen en segundo
+plano: tardan entre unos segundos y un minuto según la página.
 
 ## Variantes
 

@@ -23,10 +23,12 @@ classifiers = [
 # Deliberadamente cortas: todo lo demás sale de la biblioteca estándar.
 # `zipfile` escribe el EPUB, `smtplib` manda el correo y `socket` habla CDP con
 # Chrome, así que no hay ni ebooklib, ni aiosmtplib, ni un cliente WebSocket.
+# `markdown` solo se usa para convertir ficheros .md locales a HTML.
 dependencies = [
-    "trafilatura>=1.12",
+    "trafilatura>=1.12,<3",
     "pillow>=9.2",
-    "beautifulsoup4>=4.11",
+    "beautifulsoup4>=4.11,<5",
+    "markdown>=3.5,<4",
 ]
 
 [project.optional-dependencies]

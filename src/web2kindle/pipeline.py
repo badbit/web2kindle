@@ -7,8 +7,10 @@ aparece antes de haber mandado nada y no se queda el envío a medias.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -48,18 +50,46 @@ def build(
     want_cover: bool | None = None,
     on_progress: Progress | None = None,
 ) -> Book:
-    """Extrae, limpia, ilustra y empaqueta. No envía ni escribe nada."""
+    """Extrae, limpia, ilustra y empaqueta. No envía ni escribe nada.
+
+    Cada entrada es una URL http(s) o la ruta de un fichero local
+    (`.md`/`.html`/`.txt`); se pueden mezclar en un mismo volumen.
+    """
     say = on_progress or (lambda _message: None)
     if not urls:
-        raise ValueError("No se ha pasado ninguna URL")
+        raise ValueError("No se ha pasado ninguna URL o fichero")
+
+    # Un EPUB local se entrega tal cual (reconstruirlo rompería portada,
+    # índice y fuentes): por eso no puede mezclarse con otras entradas.
+    if any(Path(u).expanduser().suffix.lower() == ".epub" for u in urls):
+        if len(urls) != 1:
+            raise ValueError(
+                "Un fichero .epub se envía tal cual y no se puede mezclar "
+                "con URLs ni otros ficheros en el mismo volumen"
+            )
+        ruta = Path(urls[0]).expanduser()
+        meta = extract.read_epub_metadata(ruta)
+        data = ruta.read_bytes()
+        say(f"EPUB leído tal cual: {len(data) / 1024:.0f} kB (sin reconstruir)")
+        return Book(
+            data=data,
+            filename=ruta.name,
+            title=title or meta.get("title") or extract._title_from_name(ruta),
+            author=author or meta.get("author", ""),
+            chapters=[],
+            articles=[],
+        )
 
     articulos: list[extract.Article] = []
     for url in urls:
         if len(urls) > 1:
             say(f"— {url}")
-        articulo = extract.extract_article(
-            url, cfg, force_js=force_js, allow_js=allow_js, on_progress=say
-        )
+        if Path(url).expanduser().is_file():
+            articulo = extract.article_from_file(url, cfg)
+        else:
+            articulo = extract.extract_article(
+                url, cfg, force_js=force_js, allow_js=allow_js, on_progress=say
+            )
         if cfg.embed_images:
             articulo.html, articulo.images = images.embed(
                 articulo.html,
@@ -68,6 +98,7 @@ def build(
                 grayscale=cfg.image_grayscale,
                 user_agent=cfg.user_agent,
                 timeout=cfg.timeout,
+                allow_private=cfg.allow_private_urls,
             )
             if articulo.images:
                 say(f"Imágenes incrustadas: {len(articulo.images)}")
@@ -177,18 +208,30 @@ def save_azw3(book: Book, cfg: Config, *, on_progress: Progress | None = None) -
             "   En Debian/Ubuntu/Mint: sudo apt install calibre"
         )
     cfg.local_dir.mkdir(parents=True, exist_ok=True)
-    origen = cfg.local_dir / book.filename
-    origen.write_bytes(book.data)
-    destino = origen.with_suffix(".azw3")
+    # Temporal con nombre único: dos trabajos en paralelo no se pisan.
+    origen = cfg.local_dir / f".{Path(book.filename).stem}-{uuid.uuid4().hex[:8]}.epub"
+    destino = cfg.local_dir / Path(book.filename).with_suffix(".azw3")
+    for n in range(2, 1000):
+        if not destino.exists():
+            break
+        destino = cfg.local_dir / f"{Path(book.filename).stem}-{n}.azw3"
     say(f"Convirtiendo a AZW3 → {destino}")
-    resultado = subprocess.run(
-        ["ebook-convert", str(origen), str(destino), "--output-profile", cfg.output_profile],
-        capture_output=True,
-        text=True,
-    )
-    origen.unlink(missing_ok=True)
+    try:
+        origen.write_bytes(book.data)
+        resultado = subprocess.run(
+            ["ebook-convert", str(origen), str(destino),
+             "--output-profile", cfg.output_profile],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("ebook-convert tardó más de 600 s y se canceló") from exc
+    finally:
+        origen.unlink(missing_ok=True)
     if resultado.returncode != 0:
         cola = (resultado.stderr or resultado.stdout).strip().splitlines()
+        destino.unlink(missing_ok=True)
         raise RuntimeError("ebook-convert falló: " + (cola[-1] if cola else "sin detalle"))
     return destino
 
@@ -197,7 +240,8 @@ def log(url: str, outcome: str) -> None:
     """Una línea por operación: los fallos del lado de Amazon son silenciosos."""
     try:
         state_dir().mkdir(parents=True, exist_ok=True)
-        with log_path().open("a", encoding="utf-8") as fh:
+        fd = os.open(log_path(), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
             fh.write(f"{datetime.now().astimezone().isoformat()}\t{url}\t{outcome}\n")
     except OSError:
         pass                                       # el registro nunca debe romper un envío

@@ -21,6 +21,7 @@ import secrets
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -30,6 +31,9 @@ from .pipeline import build, deliver_email, log, save_azw3
 
 MAX_BODY = 8192
 MODOS = {"", "send", "local", "both", "js"}
+MAX_PENDIENTES = 8                    # en ejecución + en cola; el resto, 429
+MAX_CONCURRENTES = 2                  # cada trabajo puede levantar un Chrome
+_HOSTS_OK = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
 
 class Estado:
@@ -37,10 +41,27 @@ class Estado:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self.semaphore = threading.BoundedSemaphore(MAX_CONCURRENTES)
         self.pendientes = 0
         self.ok = 0
         self.error = 0
         self.ultimo: dict | None = None
+        self.trabajos: dict[str, dict] = {}   # id → estado (máx. 50, recientes)
+
+    def reservar(self) -> bool:
+        """Aparta un hueco en la cola; False si está llena."""
+        with self.lock:
+            if self.pendientes >= MAX_PENDIENTES:
+                return False
+            self.pendientes += 1
+            return True
+
+    def registrar(self, job_id: str, **campos) -> None:
+        with self.lock:
+            trabajo = {"id": job_id, **campos}
+            self.trabajos[job_id] = trabajo
+            while len(self.trabajos) > 50:
+                self.trabajos.pop(next(iter(self.trabajos)))
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -57,42 +78,62 @@ class Estado:
 ESTADO = Estado()
 
 
-def run_job(url: str, modo: str, cfg: Config) -> None:
-    """Convierte y entrega un artículo. Se ejecuta en su propio hilo."""
-    with ESTADO.lock:
-        ESTADO.pendientes += 1
+def run_job(url: str, modo: str, cfg: Config, job_id: str = "") -> None:
+    """Convierte y entrega un artículo. Se ejecuta en su propio hilo.
+
+    El hueco lo aparta `handle_send` con `ESTADO.reservar()` antes de lanzar
+    el hilo; aquí solo se descuenta, en `finally`.
+    """
     empezado = time.time()
     detalle = ""
     ok = False
+    estado_txt = "en curso"
+    if job_id:
+        ESTADO.registrar(job_id, url=url, modo=modo or "send", estado="en curso")
     try:
-        libro = build(
-            [url],
-            cfg,
-            force_js=(modo == "js"),
-            on_progress=lambda mensaje: print(f"    {mensaje}", flush=True),
-        )
-        if modo == "local":
-            detalle = str(save_azw3(libro, cfg))
-        else:
-            deliver_email(libro, cfg)
-            detalle = libro.title
-            if modo == "both":
-                detalle = f"{libro.title} → {save_azw3(libro, cfg)}"
-        ok = True
-        log(url, modo or "enviado")
+        with ESTADO.semaphore:
+            libro = build(
+                [url],
+                cfg,
+                force_js=(modo == "js"),
+                on_progress=lambda mensaje: print(f"    {mensaje}", flush=True),
+            )
+            if modo == "local":
+                detalle = str(save_azw3(libro, cfg))
+            else:
+                deliver_email(libro, cfg)
+                detalle = libro.title
+                if modo == "both":
+                    # El correo ya salió: un fallo de Calibre no debe marcar
+                    # el trabajo como no entregado (invita a reenviar).
+                    try:
+                        detalle = f"{libro.title} → {save_azw3(libro, cfg)}"
+                    except Exception as exc:     # noqa: BLE001 - ya advertido abajo
+                        detalle = f"{libro.title} (correo enviado; falló el AZW3: {exc})"
+            ok = True
+            estado_txt = "ok" if "falló el AZW3" not in detalle else "ok (AZW3 falló)"
+            log(url, modo or "enviado")
     except Exception as exc:                      # noqa: BLE001 - el hilo no debe morir
         detalle = str(exc).replace("\n", " ")[:300]
+        estado_txt = "error"
         log(url, f"ERROR: {detalle}")
-
-    segundos = round(time.time() - empezado, 1)
-    with ESTADO.lock:
-        ESTADO.pendientes -= 1
-        if ok:
-            ESTADO.ok += 1
-        else:
-            ESTADO.error += 1
-        ESTADO.ultimo = {"url": url, "ok": ok, "detalle": detalle, "segundos": segundos}
-    print(f"[{'ok' if ok else 'ERROR'}] {url} ({segundos}s) {detalle}", flush=True)
+    finally:
+        segundos = round(time.time() - empezado, 1)
+        with ESTADO.lock:
+            ESTADO.pendientes = max(0, ESTADO.pendientes - 1)
+            if ok:
+                ESTADO.ok += 1
+            else:
+                ESTADO.error += 1
+            ESTADO.ultimo = {
+                "id": job_id, "url": url, "ok": ok,
+                "detalle": detalle, "segundos": segundos,
+            }
+            if job_id and job_id in ESTADO.trabajos:
+                ESTADO.trabajos[job_id].update(
+                    estado=estado_txt, detalle=detalle, segundos=segundos
+                )
+        print(f"[{'ok' if ok else 'ERROR'}] {url} ({segundos}s) {detalle}", flush=True)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -100,11 +141,31 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     cfg: Config                                    # lo inyecta main()
 
+    def setup(self) -> None:                      # timeout: nada de hilos colgados
+        super().setup()
+        self.request.settimeout(30)
+
     # --- utilidades de respuesta ------------------------------------------
+    def _host_ok(self) -> bool:
+        host = (self.headers.get("Host") or "").strip().lower()
+        return any(host == h or host.startswith(h + ":") for h in _HOSTS_OK)
+
+    def _autorizado(self, token: str = "") -> bool:
+        token = token or self.headers.get("X-Web2kindle-Token", "")
+        return bool(self.cfg.server_token) and secrets.compare_digest(
+            token, self.cfg.server_token
+        )
+
     def _cors(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # El bookmarklet corre en el origen del artículo y necesita leer la
+        # respuesta; la autorización es el token, no el origen (sin cookies).
+        # Aun así no se refleja para peticiones sin Origin ni se usa `*`.
+        origin = self.headers.get("Origin", "")
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Web2kindle-Token")
         self.send_header("Access-Control-Max-Age", "86400")
 
     def reply(self, code: int, payload: dict) -> None:
@@ -121,6 +182,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- rutas -------------------------------------------------------------
     def do_OPTIONS(self) -> None:
+        if not self._host_ok():
+            self.reply(403, {"error": "host no permitido"})
+            return
         # Sin esto, un POST con Content-Type application/json falla en el
         # preflight antes de llegar a la comprobación del token.
         self.send_response(204)
@@ -129,9 +193,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
+        if not self._host_ok():
+            self.reply(403, {"error": "host no permitido"})
+            return
         parsed = urlparse(self.path)
+        params = parse_qs(parsed.query)
         if parsed.path == "/health":
-            self.reply(200, {**ESTADO.snapshot(), "puerto": self.cfg.server_port})
+            snap = ESTADO.snapshot()
+            token = params.get("token", [""])[0]
+            if not self._autorizado(token):
+                # Sin token: solo que está vivo. Ni último URL/título ni
+                # contadores, para que ningún origen web los lea por CORS.
+                snap = {"estado": "activo", "version": snap["version"]}
+            self.reply(200, {**snap, "puerto": self.cfg.server_port})
+            return
+        if parsed.path == "/status":
+            if not self._autorizado(params.get("token", [""])[0]):
+                self.reply(401, {"error": "token inválido"})
+                return
+            job_id = params.get("id", [""])[0]
+            with ESTADO.lock:
+                trabajo = ESTADO.trabajos.get(job_id)
+            if trabajo is None:
+                self.reply(404, {"error": "trabajo desconocido"})
+            else:
+                self.reply(200, dict(trabajo))
             return
         if parsed.path == "/send":
             params = parse_qs(parsed.query)
@@ -144,6 +230,9 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "ruta desconocida"})
 
     def do_POST(self) -> None:
+        if not self._host_ok():
+            self.reply(403, {"error": "host no permitido"})
+            return
         if urlparse(self.path).path != "/send":
             self.reply(404, {"error": "ruta desconocida"})
             return
@@ -152,6 +241,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         if length <= 0 or length > MAX_BODY:
+            # No se lee el cuerpo: se cierra la conexión para que el resto
+            # no se interprete como la siguiente petición (HTTP/1.1).
+            self.close_connection = True
             self.reply(400, {"error": "cuerpo vacío o demasiado grande"})
             return
         raw = self.rfile.read(length)
@@ -172,20 +264,33 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def handle_send(self, url: str, token: str, modo: str) -> None:
-        if not secrets.compare_digest(token, self.cfg.server_token):
+        if not self._autorizado(token):
             self.reply(401, {"error": "token inválido"})
             return
-        if not re.match(r"^https?://[^\s]+$", url):
+        if not re.match(r"^https?://[^\s]+$", url, re.IGNORECASE):
             self.reply(400, {"error": "URL inválida"})
             return
         if modo not in MODOS:
             self.reply(400, {"error": f"modo desconocido: {modo}"})
             return
+        if not ESTADO.reservar():
+            self.reply(429, {"error": "servidor ocupado: demasiados trabajos en curso"})
+            return
 
-        threading.Thread(
-            target=run_job, args=(url, modo, self.cfg), daemon=True
-        ).start()
-        self.reply(202, {"estado": "aceptado", "url": url, "modo": modo or "send"})
+        job_id = uuid.uuid4().hex
+        try:
+            threading.Thread(
+                target=run_job, args=(url, modo, self.cfg, job_id), daemon=True
+            ).start()
+        except RuntimeError:                     # no se pudo crear el hilo
+            with ESTADO.lock:
+                ESTADO.pendientes = max(0, ESTADO.pendientes - 1)
+            self.reply(503, {"error": "no se pudo iniciar el trabajo"})
+            return
+        self.reply(
+            202,
+            {"estado": "aceptado", "id": job_id, "url": url, "modo": modo or "send"},
+        )
 
 
 def main(argv: list[str] | None = None) -> int:

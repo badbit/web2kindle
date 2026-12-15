@@ -110,3 +110,11 @@ def test_no_se_toca_una_seccion_de_mas_abajo():
 
 def test_text_of_cuenta_solo_texto():
     assert clean.text_of("<p>uno <strong>dos</strong></p>") == "uno dos"
+
+
+def test_srcset_aporta_la_imagen_grande():
+    html = (
+        '<p><img src="https://e.org/pequena.jpg" '
+        'srcset="https://e.org/mediana.jpg 400w, https://e.org/grande.jpg 1200w" alt=""/></p>'
+    )
+    assert "https://e.org/grande.jpg" in clean.clean(html)

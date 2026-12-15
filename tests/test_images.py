@@ -79,3 +79,17 @@ def test_una_imagen_que_no_se_puede_leer_se_cae_sola():
 def test_la_figura_que_se_queda_vacia_se_va():
     html, _ = images.embed('<figure><img src="data:image/png;base64,bm8="/></figure><p>t</p>')
     assert "figure" not in html
+
+
+def test_bomba_de_pixeles_se_rechaza_sin_cargarla():
+    """Una PNG diminuta que declara 100000×100000 no debe llegar a `.load()`."""
+    import struct
+    import zlib
+
+    def chunk(tipo, datos):
+        return (struct.pack(">I", len(datos)) + tipo + datos
+                + struct.pack(">I", zlib.crc32(tipo + datos) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", 100000, 100000, 8, 2, 0, 0, 0)
+    raw = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IEND", b"")
+    assert images._process(raw, "https://e.org/x.png", max_width=1200, grayscale=False) is None

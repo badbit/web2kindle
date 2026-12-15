@@ -11,7 +11,7 @@
 # Disroot: smtp.disroot.org, 465 con SSL o 587 con TLS (STARTTLS).
 SMTP_HOST=smtp.disroot.org
 SMTP_PORT=465
-SMTP_ENC=SSL          # SSL (465) | TLS (STARTTLS, 587) | NONE
+SMTP_ENC=SSL          # SSL (465) | TLS o STARTTLS (587) | NONE
 SMTP_USER=tu_usuario@disroot.org
 SMTP_PASS=tu_contraseña
 
@@ -57,6 +57,10 @@ BROWSER_BUDGET=25
 # te está sirviendo una versión distinta de la página. Dejarlo vacío no vale:
 # muchos servidores rechazan las peticiones sin User-Agent.
 #USER_AGENT=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36
+# Por defecto no se descarga nada de IPs privadas/reservadas ni de localhost
+# (una URL pública no debe poder redirigir a tu LAN). Ponlo a 1 solo si
+# quieres leer páginas de tu red local o de un servidor en esta máquina.
+ALLOW_PRIVATE_URLS=0
 
 # --- Libro ----------------------------------------------------------------
 # Idioma de los metadatos. Vacío = el que declare la página. El Kindle lo usa

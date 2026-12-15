@@ -42,7 +42,8 @@ async function send(url, modo) {
 		});
 
 		if (res.ok) {
-			notify('Enviado al Kindle', shorten(url));
+			// 202 = aceptado; la conversión y el correo siguen en el servidor.
+			notify('Aceptado en web2kindle', shorten(url));
 		} else {
 			const detail = await res.text().catch(() => '');
 			const msg =
@@ -54,7 +55,7 @@ async function send(url, modo) {
 	} catch (err) {
 		notify(
 			'web2kindle: sin conexión',
-			`No se pudo contactar con 127.0.0.1:${port}. ¿Está arrancado server.py?`
+			`No se pudo contactar con 127.0.0.1:${port}. ¿Está arrancado web2kindle-server?`
 		);
 	}
 }

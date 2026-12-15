@@ -147,6 +147,16 @@ def test_justify_solo_cuando_se_pide():
     assert "text-align: justify" in epub.default_css(justify=True)
 
 
+def test_identificador_determinista_por_contenido():
+    def ident(**kwargs):
+        opf = libro(**kwargs).read("OEBPS/content.opf").decode()
+        return re.search(r"<dc:identifier[^>]*>([^<]+)</dc:identifier>", opf).group(1)
+
+    assert ident() == ident()
+    capitulo = epub.Chapter(title="Otro", html="<p>distinto</p>", url="https://e.org/b")
+    assert ident(chapter=capitulo, title="Otro") != ident()
+
+
 def test_slugify():
     assert epub.slugify("Tinta electrónica: ¿qué es?") == "tinta-electronica-que-es"
     assert epub.slugify("") == "articulo"

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import mimetypes
 import re
 import unicodedata
 import urllib.error
@@ -32,12 +33,18 @@ import urllib.request
 import zlib
 from dataclasses import dataclass, field
 from datetime import date
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import trafilatura
 
-from . import browser, clean
+from . import browser, clean, net
 from .config import Config
+
+# Una página no necesita más para ser un artículo; sin tope, un servidor
+# hostil o roto puede agotar la memoria (y gzip descomprimir sin límite).
+MAX_PAGE_BYTES = 20 * 1024 * 1024
+_CHUNK = 64 * 1024
 
 
 class ExtractError(RuntimeError):
@@ -113,24 +120,44 @@ def fetch(url: str, cfg: Config) -> tuple[str, str]:
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=cfg.timeout) as response:
-            raw = response.read()
+        with net.open_url(
+            request, timeout=cfg.timeout, allow_private=cfg.allow_private_urls
+        ) as response:
+            chunks: list[bytes] = []
+            total = 0
+            while chunk := response.read(_CHUNK):
+                total += len(chunk)
+                if total > MAX_PAGE_BYTES:
+                    raise ExtractError(
+                        f"{url} supera {MAX_PAGE_BYTES // 1024 // 1024} MB: no parece un artículo"
+                    )
+                chunks.append(chunk)
+            raw = b"".join(chunks)
             encoding = (response.headers.get("Content-Encoding") or "").lower()
             content_type = (response.headers.get("Content-Type") or "").lower()
             final_url = response.geturl() or url
+    except ExtractError:
+        raise
+    except net.UnsafeURLError as exc:
+        raise ExtractError(f"URL no permitida: {exc}") from exc
     except urllib.error.HTTPError as exc:
         raise ExtractError(f"El servidor respondió {exc.code} ({exc.reason}) para {url}") from exc
     except (urllib.error.URLError, OSError) as exc:
         raise ExtractError(f"No se pudo descargar {url}: {exc}") from exc
 
-    if encoding == "gzip":
-        raw = gzip.decompress(raw)
-    elif encoding == "deflate":
-        # Algunos servidores mandan deflate crudo, sin la cabecera zlib.
-        try:
-            raw = zlib.decompress(raw)
-        except zlib.error:
-            raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+    try:
+        if encoding == "gzip":
+            raw = gzip.decompress(raw)
+        elif encoding == "deflate":
+            # Algunos servidores mandan deflate crudo, sin la cabecera zlib.
+            try:
+                raw = zlib.decompress(raw)
+            except zlib.error:
+                raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+    except (OSError, zlib.error) as exc:
+        raise ExtractError(f"Respuesta comprimida ilegible de {url}: {exc}") from exc
+    if len(raw) > MAX_PAGE_BYTES * 4:            # bomba de descompresión
+        raise ExtractError(f"{url} se descomprime a algo inverosímil; se aborta")
 
     if "html" not in content_type and "xml" not in content_type:
         if content_type.startswith("application/pdf"):
@@ -160,6 +187,160 @@ def _decode(raw: bytes, content_type: str) -> str:
     return raw.decode("utf-8", "replace")
 
 
+# -------------------------------------------------------------- ficheros locales
+_FILE_SUFFIXES = {".md", ".markdown", ".html", ".htm", ".txt"}
+
+
+def article_from_file(path: str | Path, cfg: Config) -> Article:
+    """Lee un `.md`/`.html`/`.txt` del disco y lo deja como un artículo más.
+
+    El markdown ya es texto del autor: se convierte a HTML y se limpia, sin
+    pasar por trafilatura. El HTML guardado sí pasa por la extracción normal,
+    con un respaldo a la limpieza directa si trafilatura no encuentra
+    artículo (un fragmento suelto, sin estructura de página). Las imágenes
+    relativas se resuelven contra la carpeta del fichero (`file://`), que
+    `images` sabe leer. No se exige `ABORT_CHARS`: un fichero corto pero
+    legítimo es del usuario, no basura de extracción; solo se aborta con cero.
+    """
+    ruta = Path(path).expanduser()
+    if not ruta.is_file():
+        raise ExtractError(f"No existe el fichero: {ruta}")
+    sufijo = ruta.suffix.lower()
+    if sufijo not in _FILE_SUFFIXES:
+        raise ExtractError(
+            f"{ruta.name}: formato no soportado ({sufijo or 'sin extensión'}). "
+            "Uso .md, .markdown, .html, .htm o .txt"
+        )
+    if ruta.stat().st_size > MAX_PAGE_BYTES:
+        raise ExtractError(f"{ruta} supera {MAX_PAGE_BYTES // 1024 // 1024} MB")
+    raw = ruta.read_bytes()
+    uri = ruta.resolve().as_uri()
+
+    if sufijo in (".md", ".markdown"):
+        meta, texto = _front_matter(raw.decode("utf-8", "replace"))
+        fragmento = _markdown_a_html(texto)
+        article = Article(
+            url=uri,
+            title=meta.get("title") or _first_heading(fragmento) or _title_from_name(ruta),
+            author=meta.get("author", ""),
+            date=meta.get("date", ""),
+            language=meta.get("language") or meta.get("lang") or cfg.language,
+            html=clean.clean(fragmento, base_url=uri),
+            method="fichero",
+        )
+    elif sufijo == ".txt":
+        texto = _decode(raw, "text/plain; charset=utf-8")
+        fragmento = "".join(
+            f"<p>{_escape(p.strip())}</p>"
+            for p in re.split(r"\n\s*\n", texto) if p.strip()
+        )
+        article = Article(
+            url=uri, title=_title_from_name(ruta), language=cfg.language,
+            html=clean.clean(fragmento, base_url=uri), method="fichero",
+        )
+    else:                                    # .html / .htm
+        tipo = mimetypes.guess_type(ruta.name)[0] or "text/html"
+        texto = _decode(raw, tipo)
+        article = _from_html(texto, uri, cfg, method="fichero")
+        if article.chars == 0:               # fragmento sin estructura de artículo
+            article.html = clean.clean(texto, base_url=uri)
+            _fill_metadata(article, texto, uri, cfg)
+            if not article.title or article.title == article.domain:
+                article.title = _first_heading(article.html) or _title_from_name(ruta)
+
+    if not article.chars:
+        raise ExtractError(f"{ruta} no contiene texto aprovechable")
+    if not article.title:
+        article.title = _title_from_name(ruta)
+    return article
+
+
+def read_epub_metadata(path: str | Path) -> dict[str, str]:
+    """Metadatos básicos (`title`/`author`/`language`) de un EPUB, sin tocarlo.
+
+    Un EPUB de entrada no se reconstruye (perdería portada, índice, fuentes
+    y notas); se reenvía tal cual. Esto solo lee `content.opf`, vía
+    `META-INF/container.xml`, para titular el correo y el fichero.
+    """
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    ruta = Path(path).expanduser()
+    if not ruta.is_file():
+        raise ExtractError(f"No existe el fichero: {ruta}")
+    try:
+        with zipfile.ZipFile(ruta) as zf:
+            nombres = set(zf.namelist())
+            if "mimetype" not in nombres or "META-INF/container.xml" not in nombres:
+                raise ExtractError(f"{ruta.name} no parece un EPUB válido")
+            if zf.read("mimetype").strip() != b"application/epub+zip":
+                raise ExtractError(f"{ruta.name} no parece un EPUB válido")
+            container = ET.fromstring(zf.read("META-INF/container.xml"))
+            opf_path = ""
+            for elemento in container.iter():
+                if elemento.tag.rsplit("}", 1)[-1] == "rootfile":
+                    opf_path = elemento.attrib.get("full-path", "")
+                    break
+            if not opf_path or opf_path not in nombres:
+                raise ExtractError(f"{ruta.name} no parece un EPUB válido")
+            raiz = ET.fromstring(zf.read(opf_path))
+    except ExtractError:
+        raise
+    except Exception as exc:             # BadZipFile, XML roto, cifrado…
+        raise ExtractError(f"No se pudo leer {ruta.name} como EPUB: {exc}") from exc
+
+    meta: dict[str, str] = {}
+    for elemento in raiz.iter():
+        nombre = elemento.tag.rsplit("}", 1)[-1]
+        texto = (elemento.text or "").strip()
+        if not texto:
+            continue
+        if nombre == "title" and "title" not in meta:
+            meta["title"] = texto
+        elif nombre == "creator" and "author" not in meta:
+            meta["author"] = texto
+        elif nombre == "language" and "language" not in meta:
+            meta["language"] = texto
+    return meta
+
+
+def _title_from_name(ruta: Path) -> str:
+    return re.sub(r"[-_]+", " ", ruta.stem).strip() or "Sin título"
+
+
+def _first_heading(fragmento: str) -> str:
+    match = re.search(r"<h[1-3][^>]*>(.*?)</h[1-3]>", fragmento, re.DOTALL | re.IGNORECASE)
+    if not match:
+        return ""
+    from bs4 import BeautifulSoup
+
+    return BeautifulSoup(match.group(1), "html.parser").get_text(" ", strip=True)
+
+
+def _front_matter(texto: str) -> tuple[dict[str, str], str]:
+    """Extrae `title/author/date/language` de un bloque inicial `---…---`."""
+    if not texto.startswith("---"):
+        return {}, texto
+    fin = texto.find("\n---", 3)
+    if fin < 0:
+        return {}, texto
+    meta: dict[str, str] = {}
+    for linea in texto[3:fin].splitlines():
+        clave, sep, valor = linea.partition(":")
+        if sep:
+            meta[clave.strip().lower()] = valor.strip().strip("\"'")
+    resto = texto[fin + 4:]
+    return meta, resto.lstrip("\n")
+
+
+def _markdown_a_html(texto: str) -> str:
+    import markdown as md_lib
+
+    return md_lib.markdown(
+        texto, extensions=["extra"], output_format="html5"
+    )
+
+
 # ---------------------------------------------------------------- extracción
 def extract_article(
     url: str,
@@ -182,7 +363,24 @@ def extract_article(
         return article
 
     say("Descargando la página")
-    page, final_url = fetch(url, cfg)
+    try:
+        page, final_url = fetch(url, cfg)
+    except ExtractError as exc:
+        # Un 403/bloqueo es justo el caso en que el navegador puede funcionar:
+        # no abortar antes de intentarlo.
+        if not allow_js:
+            raise
+        say(f"La descarga estática falló ({exc}); se intenta con el navegador")
+        try:
+            html = browser.render(
+                url, chrome_bin=cfg.chrome_bin, budget=cfg.browser_budget,
+                user_agent=cfg.user_agent,
+            )
+        except browser.BrowserError:
+            raise exc from None
+        article = _from_html(html, url, cfg, method="navegador")
+        _assert_usable(article, cfg, url)
+        return article
     best = _from_html(page, final_url, cfg, method="estático")
     say(f"Extracción estática: {best.chars} caracteres")
 

@@ -98,5 +98,35 @@ def test_la_plantilla_trae_todas_las_claves_que_se_leen():
                   "KINDLE_ADDR", "LOCAL_DIR", "OUTPUT_PROFILE", "SERVER_PORT", "SERVER_TOKEN",
                   "CHROME_BIN", "MIN_CHARS", "ABORT_CHARS", "TIMEOUT", "BROWSER_BUDGET",
                   "USER_AGENT", "LANGUAGE", "EMBED_IMAGES", "IMAGE_MAX_WIDTH", "IMAGE_GRAYSCALE",
-                  "COVER", "JUSTIFY", "CSS_FILE"):
+                  "COVER", "JUSTIFY", "CSS_FILE", "ALLOW_PRIVATE_URLS"):
         assert f"{clave}=" in plantilla, clave
+
+
+def test_valores_sin_comillas_no_se_truncan(tmp_path, monkeypatch):
+    """Antes solo sobrevivía el primer token: un secreto con espacios o `#`
+    quedaba mutilado en silencio."""
+    ruta = escribir(tmp_path, "SMTP_PASS=mi secreto largo\nTOKEN=abc#def\n")
+    datos = parse_env_file(ruta)
+    assert datos["SMTP_PASS"] == "mi secreto largo"
+    assert datos["TOKEN"] == "abc#def"
+    ruta = escribir(tmp_path, "TOKEN=abc # una nota\n")
+    assert parse_env_file(ruta)["TOKEN"] == "abc"
+
+
+def test_expandvars_solo_en_rutas_no_en_secretos(tmp_path, monkeypatch):
+    monkeypatch.setenv("W2K_CASA", "/tmp/casa")
+    ruta = escribir(tmp_path, 'SMTP_PASS=pa$W2K_CASA$$x\nLOCAL_DIR=$W2K_CASA/salida\n')
+    datos = parse_env_file(ruta)
+    assert datos["SMTP_PASS"] == "pa$W2K_CASA$$x"
+    assert datos["LOCAL_DIR"] == "/tmp/casa/salida"
+
+
+def test_smtp_enc_invalido_se_rechaza_y_starttls_es_alias(tmp_path):
+    with pytest.raises(ConfigError):
+        Config.load(escribir(tmp_path, "SMTP_ENC=STARTTLS2\n"))
+    assert Config.load(escribir(tmp_path, "SMTP_ENC=starttls\n")).smtp_enc == "TLS"
+
+
+def test_allow_private_urls(tmp_path):
+    cfg = Config.load(escribir(tmp_path, "ALLOW_PRIVATE_URLS=1\n"))
+    assert cfg.allow_private_urls is True

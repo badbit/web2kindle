@@ -120,6 +120,18 @@ def test_un_epub_enorme_se_rechaza_antes_de_conectar(smtp):
     assert smtp.instancias == []
 
 
+def test_starttls_vale_como_alias(smtp):
+    send.send(b"x", "a.epub", subject="t",
+              cfg=configurada(smtp_enc="STARTTLS", smtp_port=587))
+    assert "starttls" in smtp.instancias[0].acciones
+
+
+def test_smtp_enc_desconocido_no_manda_en_claro(smtp):
+    with pytest.raises(send.SendError):
+        send.send(b"x", "a.epub", subject="t", cfg=configurada(smtp_enc="BOGUS"))
+    assert smtp.instancias == []
+
+
 @pytest.mark.parametrize(
     ("excepcion", "texto"),
     [

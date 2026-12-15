@@ -34,6 +34,7 @@ import subprocess
 import tempfile
 import time
 import urllib.request
+from pathlib import Path
 from urllib.parse import urlparse
 
 CHROME_NAMES = (
@@ -141,7 +142,14 @@ class _WebSocket:
             if opcode == 0x9:                    # ping → pong con la misma carga
                 mask = secrets.token_bytes(4)
                 body = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
-                self._sock.sendall(bytes([0x8A, 0x80 | len(data)]) + mask + body)
+                n = len(body)
+                if n < 126:
+                    header = bytes([0x8A, 0x80 | n])
+                elif n < 65536:
+                    header = bytes([0x8A, 0x80 | 126]) + struct.pack(">H", n)
+                else:
+                    header = bytes([0x8A, 0x80 | 127]) + struct.pack(">Q", n)
+                self._sock.sendall(header + mask + body)
                 continue
             if opcode == 0xA:                    # pong suelto: se ignora
                 continue
@@ -203,34 +211,45 @@ class _Chrome:
 
     def __init__(self, binary: str, timeout: float) -> None:
         self.profile = tempfile.mkdtemp(prefix="web2kindle-chrome.")
-        self.proc = subprocess.Popen(
-            [
-                binary,
-                "--headless=new",
-                "--disable-gpu",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                "--disable-dev-shm-usage",
-                "--mute-audio",
-                "--hide-scrollbars",
-                "--window-size=1280,2200",
-                "--remote-debugging-port=0",   # que elija él y lo escriba en el perfil
-                f"--user-data-dir={self.profile}",
-                "about:blank",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        self.port = self._wait_for_port(timeout=15.0)
-        self.ws = _WebSocket(self._page_socket(), timeout=timeout)
+        self.ws: _WebSocket | None = None
+        self.proc: subprocess.Popen | None = None
         self._id = 0
+        try:
+            self.proc = subprocess.Popen(
+                [
+                    binary,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-extensions",
+                    "--disable-dev-shm-usage",
+                    "--mute-audio",
+                    "--hide-scrollbars",
+                    "--window-size=1280,2200",
+                    "--remote-debugging-port=0",   # que elija él y lo escriba en el perfil
+                    "--remote-debugging-address=127.0.0.1",
+                    f"--user-data-dir={self.profile}",
+                    "about:blank",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,        # grupo propio: poder matar a los hijos
+            )
+            self.port = self._wait_for_port(timeout=15.0)
+            self.ws = _WebSocket(self._page_socket(), timeout=timeout)
+        except BaseException:
+            # Si el arranque falla a medias, Chrome no se queda huérfano ni
+            # el perfil temporal en disco (antes esto solo lo limpiaba el
+            # `finally` de render(), que nunca llegaba a ejecutarse).
+            self.close()
+            raise
 
     def _wait_for_port(self, timeout: float) -> int:
-        marker = os.path.join(self.profile, "DevToolsActivePort")
+        marker = Path(self.profile) / "DevToolsActivePort"
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if self.proc.poll() is not None:
+            if self.proc is not None and self.proc.poll() is not None:
                 raise BrowserError("Chrome terminó nada más arrancar")
             try:
                 lines = marker.read_text(encoding="utf-8").split("\n")
@@ -251,16 +270,23 @@ class _Chrome:
         raise BrowserError("Chrome no expuso ninguna pestaña por CDP")
 
     def cmd(self, method: str, **params: object) -> dict:
+        if self.ws is None:
+            raise BrowserError("Chrome ya está cerrado")
         self._id += 1
         want = self._id
-        self.ws.send(json.dumps({"id": want, "method": method, "params": params}))
-        while True:
-            message = json.loads(self.ws.recv())
-            if message.get("id") != want:
-                continue                          # evento asíncrono: no interesa
-            if "error" in message:
-                raise BrowserError(f"{method}: {message['error'].get('message', message['error'])}")
-            return message.get("result", {})
+        try:
+            self.ws.send(json.dumps({"id": want, "method": method, "params": params}))
+            while True:
+                message = json.loads(self.ws.recv())
+                if message.get("id") != want:
+                    continue                      # evento asíncrono: no interesa
+                if "error" in message:
+                    raise BrowserError(
+                        f"{method}: {message['error'].get('message', message['error'])}"
+                    )
+                return message.get("result", {})
+        except (OSError, ValueError) as exc:      # timeout de socket, JSON roto…
+            raise BrowserError(f"CDP falló en {method}: {exc}") from exc
 
     def evaluate(self, expression: str) -> object:
         result = self.cmd(
@@ -272,15 +298,21 @@ class _Chrome:
         return result.get("result", {}).get("value")
 
     def close(self) -> None:
-        try:
+        if self.ws is not None:
             self.ws.close()
-        finally:
-            self.proc.terminate()
+            self.ws = None
+        if self.proc is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.proc.pid, 15)     # SIGTERM a todo el grupo
             try:
                 self.proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
-            shutil.rmtree(self.profile, ignore_errors=True)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(self.proc.pid, 9)  # SIGKILL si no respondió
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self.proc.wait(timeout=5)
+            self.proc = None
+        shutil.rmtree(self.profile, ignore_errors=True)
 
 
 def render(

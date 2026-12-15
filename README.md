@@ -93,7 +93,39 @@ web2kindle --no-cover https://example.com/articulo   # sin portada generada
 web2kindle -t 'Mi título' -a 'Autora' <url>          # metadatos a mano
 web2kindle url1 url2 url3                            # un solo EPUB con índice
 web2kindle --individual url1 url2                    # un archivo por URL
+web2kindle ~/notas/articulo.md                       # fichero Markdown local
+web2kindle ~/Descargas/pagina.html                  # página HTML guardada
+web2kindle https://e.org/a ~/notas/b.md              # mezcla de URL y fichero
+web2kindle ~/libros/libro.epub                      # EPUB tal cual, sin reconstruir
 ```
+
+Un `.epub` se valida y se entrega **tal cual** (el título y el autor se leen
+de su `content.opf` para el asunto), así conserva portada, índice y fuentes;
+por eso ha de ser la única entrada de la invocación.
+
+### Ficheros locales
+
+Además de URLs, cualquier argumento puede ser la ruta de un fichero
+`.md`/`.markdown`, `.html`/`.htm`, `.txt` o `.epub` de tu disco. Se convierte con el
+mismo pipeline (limpieza, portada, EPUB, correo o `--local`), así que no hay
+que abrir un conversor aparte. Las imágenes relativas (`![foto](img.jpg)` o
+`<img src="img.jpg">`) se buscan junto al fichero y se incrustan; un enlace
+`file:` se deja como texto, porque en el EPUB no llevaría a ninguna parte.
+
+Del Markdown se respeta una cabecera inicial opcional:
+
+```markdown
+---
+title: Mi nota
+author: Yo
+date: 2026-01-02
+---
+# Título si no hay `title` arriba
+```
+
+Sin cabecera, el título sale del primer encabezado o del nombre del fichero.
+El servidor local y la extensión siguen aceptando solo URLs: los ficheros se
+envían desde la CLI.
 
 `--help` lista todas las opciones.
 
@@ -201,7 +233,10 @@ tail ~/.local/state/web2kindle/log
 
 Merece la pena mirarlo cuando algo no aparece en el Kindle, porque los fallos
 del lado de Amazon son silenciosos. El servidor local además expone un resumen
-en `http://127.0.0.1:8231/health`.
+en `http://127.0.0.1:8231/health` (sin token solo confirma que está vivo; con
+`?token=…` o la cabecera `X-Web2kindle-Token` incluye el último trabajo) y el
+estado de cada envío aceptado en `/status?id=…&token=…` — el `202` de `/send`
+solo significa «aceptado», la conversión sigue en segundo plano.
 
 ## Limitaciones conocidas
 
@@ -214,6 +249,10 @@ en `http://127.0.0.1:8231/health`.
 - **50 MB por correo.** Es el tope de Amazon. Un artículo con muchas fotos puede
   acercarse; `IMAGE_MAX_WIDTH` más bajo o `EMBED_IMAGES=0` lo resuelven.
 - **Un Kindle por configuración.** `KINDLE_ADDR` es una sola dirección.
+- **Direcciones privadas.** Por defecto no se descarga nada de IPs
+  privadas/reservadas ni de `localhost` (para que una URL pública no pueda
+  redirigir a tu LAN). Si lees páginas de tu red local, pon
+  `ALLOW_PRIVATE_URLS=1`.
 
 ## Desarrollo
 

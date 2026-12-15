@@ -27,6 +27,8 @@ from bs4 import BeautifulSoup
 
 MAX_IMAGES = 60
 MAX_BYTES = 12 * 1024 * 1024          # una sola imagen no debería pasar de aquí
+MAX_PIXELS = 30_000_000               # tras descomprimir: una PNG pequeña puede ser enorme
+MAX_HEIGHT = 30_000
 
 # El tipo lleva barra (`image/png`) y detrás puede venir cualquier parámetro
 # antes del `;base64`, así que ni el tipo ni los parámetros se pueden acotar.
@@ -55,6 +57,7 @@ def embed(
     user_agent: str = "",
     timeout: float = 20.0,
     workers: int = 8,
+    allow_private: bool = False,
 ) -> tuple[str, list[Image]]:
     """Baja las imágenes del fragmento y reescribe los `src` al nombre local.
 
@@ -79,7 +82,8 @@ def embed(
             lambda src: (
                 src,
                 _one(src, max_width=max_width, grayscale=grayscale,
-                     user_agent=user_agent, timeout=timeout),
+                     user_agent=user_agent, timeout=timeout,
+                     allow_private=allow_private),
             ),
             fuentes,
         )
@@ -102,9 +106,11 @@ def embed(
     return (body.decode_contents() if body else soup.decode()).strip(), list(unicas.values())
 
 
-def _one(src: str, *, max_width: int, grayscale: bool, user_agent: str, timeout: float):
+def _one(src: str, *, max_width: int, grayscale: bool, user_agent: str, timeout: float,
+         allow_private: bool = False):
     try:
-        raw = _read(src, user_agent=user_agent, timeout=timeout)
+        raw = _read(src, user_agent=user_agent, timeout=timeout,
+                    allow_private=allow_private)
         if not raw or len(raw) > MAX_BYTES:
             return None
         return _process(raw, src, max_width=max_width, grayscale=grayscale)
@@ -114,22 +120,42 @@ def _one(src: str, *, max_width: int, grayscale: bool, user_agent: str, timeout:
         return None
 
 
-def _read(src: str, *, user_agent: str, timeout: float) -> bytes:
+def _read_local(path_str: str) -> bytes:
+    """Lee una imagen del disco (ficheros locales), con el mismo tope de tamaño."""
+    from pathlib import Path
+
+    ruta = Path(urllib.parse.unquote(path_str)).expanduser()
+    if not ruta.is_file():
+        return b""
+    with ruta.open("rb") as fh:
+        return fh.read(MAX_BYTES + 1)
+
+
+def _read(src: str, *, user_agent: str, timeout: float, allow_private: bool = False) -> bytes:
+    if src.startswith("file://"):
+        return _read_local(urllib.parse.urlsplit(src).path)
     if src.startswith("data:"):
         match = _DATA_URI_RE.match(src)
         if not match:
             return b""
         payload = match.group("data")
+        if len(payload) > MAX_BYTES * 4 // 3 + 16:   # ya decodificada no cabría
+            return b""
         try:
             if ";base64" in (match.group("params") or "").lower():
                 return base64.b64decode(payload)
             return urllib.parse.unquote_to_bytes(payload)
         except (binascii.Error, ValueError):
             return b""
+    if "://" not in src:                 # ruta relativa a un fichero local
+        return _read_local(src)
+
+    from . import net
+
     request = urllib.request.Request(
         src, headers={"User-Agent": user_agent or "web2kindle", "Accept": "image/*,*/*;q=0.8"}
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with net.open_url(request, timeout=timeout, allow_private=allow_private) as response:
         return response.read(MAX_BYTES + 1)
 
 
@@ -137,7 +163,16 @@ def _process(raw: bytes, src: str, *, max_width: int, grayscale: bool) -> Image 
     from PIL import Image as PILImage
     from PIL import ImageOps
 
-    with PILImage.open(BytesIO(raw)) as image:
+    PILImage.MAX_IMAGE_PIXELS = MAX_PIXELS
+    try:
+        opened = PILImage.open(BytesIO(raw))
+    except Exception:                    # incluye DecompressionBombError
+        return None
+    with opened as image:
+        # Antes de cargar: el tamaño declarado ya delata la bomba (12 MB
+        # comprimidos pueden declarar cientos de megapíxeles).
+        if image.width * image.height > MAX_PIXELS or image.height > MAX_HEIGHT:
+            return None
         image.load()
         image = ImageOps.exif_transpose(image) or image
 

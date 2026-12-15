@@ -9,6 +9,7 @@ lo que hay es `--no-cover` para quitarla.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import secrets
 import shutil
@@ -50,7 +51,10 @@ def parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"Configuración: {config_path()}\nRegistro: {log_path()}",
     )
-    p.add_argument("urls", nargs="*", metavar="URL", help="una o varias direcciones")
+    p.add_argument(
+        "urls", nargs="*", metavar="URL|FICHERO",
+        help="direcciones http(s) y/o ficheros locales .md, .html, .htm, .txt",
+    )
 
     salida = p.add_argument_group("modos de salida")
     salida.add_argument(
@@ -111,22 +115,24 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         return fail(str(exc))
 
+    cfg_path = Path(args.config) if args.config else config_path()
     if args.check:
-        return check(cfg)
+        return check(cfg, cfg_path)
     if args.bookmarklet:
-        return bookmarklet(cfg)
+        return bookmarklet(cfg, cfg_path)
 
     if not args.urls:
         parser().print_help()
         return 1
     for url in args.urls:
-        if not url.startswith(("http://", "https://")):
-            return fail(f"No parece una URL: {url}")
+        if url.lower().startswith(("http://", "https://")):
+            continue
+        if Path(url).expanduser().is_file():
+            continue
+        return fail(f"No parece una URL ni un fichero existente: {url}")
 
-    if args.no_js and args.js:
-        return fail("--js y --no-js se contradicen")
-    if args.js and len(args.urls) > 1:
-        return fail("--js admite una sola URL cada vez")
+    if error := _error_combinaciones(args):
+        return fail(error)
 
     modo = "send"
     if args.output or args.no_send:
@@ -151,15 +157,58 @@ def main(argv: list[str] | None = None) -> int:
     fallos = 0
     for grupo in grupos:
         try:
-            procesar(grupo, cfg, args, modo)
-        except (ExtractError, BrowserError, SendError, ConfigError, RuntimeError) as exc:
+            fallos += procesar(grupo, cfg, args, modo) or 0
+        except (ExtractError, BrowserError, SendError, ConfigError, RuntimeError,
+                OSError, ValueError) as exc:
             fallos += 1
             log(" ".join(grupo), f"ERROR: {exc}".replace("\n", " ")[:200])
             fail(str(exc))
     return 1 if fallos else 0
 
 
-def procesar(urls: list[str], cfg: Config, args, modo: str) -> None:
+def _error_combinaciones(args) -> str:
+    """Opciones que se contradicen: mejor un error claro que precedencia muda."""
+    modos = []
+    if args.local:
+        modos.append("--local")
+    if args.both:
+        modos.append("--both")
+    if args.no_send or args.output:
+        modos.append("--no-send/-o")
+    if len(modos) > 1:
+        return f"{', '.join(modos)} son excluyentes entre sí"
+    if args.bundle and args.individual:
+        return "--bundle y --individual se contradicen"
+    if args.individual and len(args.urls) > 1 and (args.title or args.author):
+        return (
+            "--title/--author no aplican con --individual y varias URL "
+            "(se pondría el mismo título a todos y se sobrescribirían)"
+        )
+    if args.no_js and args.js:
+        return "--js y --no-js se contradicen"
+    if args.js and len(args.urls) > 1:
+        return "--js admite una sola URL cada vez"
+    if args.js and not args.urls[0].lower().startswith(("http://", "https://")):
+        return "--js solo tiene sentido con URLs http(s), no con ficheros locales"
+    if len(args.urls) > 1 and any(
+        u.lower().endswith(".epub") for u in args.urls
+    ):
+        return "Un fichero .epub se envía tal cual y no se puede mezclar con otras entradas"
+    return ""
+
+
+def _unique_path(destino: Path) -> Path:
+    """Si el nombre automático ya existe, añade -2, -3… en vez de sobrescribir."""
+    if not destino.exists():
+        return destino
+    for n in range(2, 1000):
+        candidato = destino.with_name(f"{destino.stem}-{n}{destino.suffix}")
+        if not candidato.exists():
+            return candidato
+    return destino
+
+
+def procesar(urls: list[str], cfg: Config, args, modo: str) -> int:
     libro = build(
         urls,
         cfg,
@@ -173,20 +222,23 @@ def procesar(urls: list[str], cfg: Config, args, modo: str) -> None:
 
     if modo == "none":
         destino = Path(args.output) if args.output else Path.cwd() / libro.filename
+        explicito = bool(args.output) and not destino.is_dir()
         if destino.is_dir():
             destino = destino / libro.filename
+        if not explicito:
+            destino = _unique_path(destino)
         destino.parent.mkdir(parents=True, exist_ok=True)
         destino.write_bytes(libro.data)
         info("EPUB generado (sin enviar):")
         print(destino)
         log(" ".join(urls), "generado")
-        return
+        return 0
 
     if modo == "local":
         destino = save_azw3(libro, cfg, on_progress=info)
         print(destino)
         log(" ".join(urls), "local")
-        return
+        return 0
 
     deliver_email(libro, cfg, on_progress=info)
     log(" ".join(urls), "enviado")
@@ -195,9 +247,15 @@ def procesar(urls: list[str], cfg: Config, args, modo: str) -> None:
         "correos aprobados de Amazon: los descarta en silencio."
     )
     if modo == "both":
-        destino = save_azw3(libro, cfg, on_progress=info)
+        try:
+            destino = save_azw3(libro, cfg, on_progress=info)
+        except Exception as exc:    # el correo ya salió: no es un fallo total
+            warn(f"El correo ya se envió, pero no se pudo guardar el AZW3: {exc}")
+            log(" ".join(urls), "enviado (falló AZW3 local)")
+            return 1
         print(destino)
         log(" ".join(urls), "local")
+    return 0
 
 
 # ------------------------------------------------------------------ auxiliares
@@ -216,8 +274,14 @@ def init_config() -> int:
         plantilla = plantilla.replace("CHROME_BIN=/usr/bin/google-chrome", f"CHROME_BIN={chrome}")
 
     destino.parent.mkdir(parents=True, exist_ok=True)
-    destino.write_text(plantilla, encoding="utf-8")
-    destino.chmod(0o600)                            # lleva la contraseña del SMTP
+    # 0600 desde la creación: la plantilla ya lleva el token del servidor.
+    try:
+        fd = os.open(destino, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        info(f"Ya existe {destino}; no se toca.")
+        return 0
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(plantilla)
     info(f"Configuración creada en {destino} (permisos 0600)")
     warn("Edítala: hacen falta SMTP_USER, SMTP_PASS, FROM_ADDR y KINDLE_ADDR.")
     return 0
@@ -233,25 +297,28 @@ def _find_chrome() -> str:
     return find_chrome()
 
 
-def bookmarklet(cfg: Config) -> int:
+def bookmarklet(cfg: Config, path: Path | None = None) -> int:
     if not cfg.server_token or cfg.server_token == "cambia_esto":
-        return fail(f"SERVER_TOKEN no está configurado en {config_path()}")
+        return fail(f"SERVER_TOKEN no está configurado en {path or config_path()}")
+    token_js = json.dumps(cfg.server_token)      # cadena JS segura, con escapes
     print(
         f"javascript:(()=>{{fetch('http://127.0.0.1:{cfg.server_port}/send',{{method:'POST',"
         "headers:{'Content-Type':'text/plain'},"
-        f"body:JSON.stringify({{url:location.href,token:'{cfg.server_token}'}})}})"
-        ".then(r=>r.ok?alert('Enviado al Kindle'):r.text().then(t=>alert('Error: '+t)),"
+        f"body:JSON.stringify({{url:location.href,token:{token_js}}})}})"
+        ".then(r=>r.ok?alert('Aceptado: convirtiendo y enviando')"
+        ":r.text().then(t=>alert('Error: '+t)),"
         "e=>alert('Error: '+e));})()"
     )
     return 0
 
 
-def check(cfg: Config) -> int:
+def check(cfg: Config, path: Path | None = None) -> int:
     """Diagnóstico rápido: qué hay, qué falta y qué queda por configurar."""
     problemas = 0
+    path = path or config_path()
 
     print(f"web2kindle {__version__}")
-    print(f"  configuración   {config_path()}")
+    print(f"  configuración   {path}")
 
     for modulo, etiqueta in (("trafilatura", "trafilatura"), ("PIL", "Pillow"), ("bs4", "bs4")):
         try:
@@ -285,8 +352,8 @@ def check(cfg: Config) -> int:
     if aviso := cfg.kindle_warning:
         print(f"  aviso           {aviso}")
 
-    if os.access(config_path(), os.R_OK):
-        modo = config_path().stat().st_mode & 0o777
+    if os.access(path, os.R_OK):
+        modo = path.stat().st_mode & 0o777
         if modo & 0o077:
             print(f"  permisos        {modo:03o}: lleva la contraseña, debería ser 600")
             problemas += 1

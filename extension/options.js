@@ -32,6 +32,6 @@ $('probar').addEventListener('click', async () => {
 			'ok'
 		);
 	} catch {
-		estado(`No responde en 127.0.0.1:${port}. ¿Está arrancado server.py?`, 'mal');
+		estado(`No responde en 127.0.0.1:${port}. ¿Está arrancado web2kindle-server?`, 'mal');
 	}
 });
